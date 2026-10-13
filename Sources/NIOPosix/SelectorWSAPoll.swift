@@ -278,6 +278,41 @@ extension Selector: _SelectorBackendProtocol {
         )
     }
 
+    /// Remove every entry marked in `deregisteredFDs` from `pollFDs` in a single linear in-place
+    /// compaction pass: walk `pollFDs` once with a read/write cursor, dropping entries whose index
+    /// is in `deregisteredFDs` and updating `pollFDIndexes` for any surviving entry that shifted
+    /// left. This is O(n) and avoids both a `sorted(by: >)` (O(k log k)) and per-call
+    /// `pollFDs.remove(at:)` (O(n) each, O(k·n) total).
+    ///
+    /// The wakeup socket is always at `pollFDs[0]` and is never registered in `pollFDIndexes`, so
+    /// index 0 is a fixed survivor.
+    ///
+    /// `registrations` is deliberately not touched: `Selector.deregister` removes the registration
+    /// before it calls `deregister0`, so it is already gone. Removing it again here, keyed by the
+    /// socket handle, would delete the registration of a *new* socket that was handed the same
+    /// handle value after the old one was closed.
+    @usableFromInline
+    func compactDeregisteredFDs0() {
+        guard !self.deregisteredFDs.isEmpty else {
+            return
+        }
+        var write = 0
+        for read in 0..<self.pollFDs.count {
+            if self.deregisteredFDs.contains(read) {
+                continue
+            }
+            if write != read {
+                self.pollFDs[write] = self.pollFDs[read]
+                if write != 0 {
+                    self.pollFDIndexes[NIOBSDSocket.Handle(self.pollFDs[write].fd)] = write
+                }
+            }
+            write += 1
+        }
+        self.pollFDs.removeLast(self.pollFDs.count - write)
+        self.deregisteredFDs.removeAll(keepingCapacity: true)
+    }
+
     @inlinable
     func whenReady0(
         strategy: SelectorStrategy,
@@ -300,6 +335,16 @@ extension Selector: _SelectorBackendProtocol {
             !self.pollFDs.isEmpty,
             "pollFDs should never be empty here, since we need an eventFD for waking up on demand"
         )
+
+        // Drop every deregistered entry BEFORE polling, not only after a poll that returned events.
+        //
+        // `deregister0` only marks an entry. A channel deregisters and then closes its socket
+        // synchronously (`BaseSocketChannel.close0`), and that can happen from any task running
+        // on the loop, not just from an I/O event handler. If compaction ran only after
+        // `result > 0`, the next `WSAPoll` would be handed a socket that is already closed and
+        // fail with WSAENOTSOCK, which `MultiThreadedEventLoopGroup` turns into a `fatalError`.
+        self.compactDeregisteredFDs0()
+
         // We always have at least the wakeup socket in pollFDs
         let result = self.pollFDs.withUnsafeMutableBufferPointer { ptr in
             WSAPoll(ptr.baseAddress!, UInt32(ptr.count), time)
@@ -340,35 +385,6 @@ extension Selector: _SelectorBackendProtocol {
                 }
 
                 try body((SelectorEvent(io: selectorEvent, registration: registration)))
-            }
-
-            // Clean up any deregistered fds in a single linear in-place compaction
-            // pass: walk `pollFDs` once with a read/write cursor, dropping entries
-            // whose index is in `deregisteredFDs` and updating `pollFDIndexes`
-            // for any surviving entry that shifted left. This is O(n) and avoids
-            // both the previous `sorted(by: >)` (O(k log k)) and per-call
-            // `pollFDs.remove(at:)` (O(n) each, O(k·n) total).
-            //
-            // The wakeup socket is always at `pollFDs[0]` and is never registered
-            // in `pollFDIndexes`, so we treat index 0 as a fixed survivor.
-            if !self.deregisteredFDs.isEmpty {
-                var write = 0
-                for read in 0..<self.pollFDs.count {
-                    if self.deregisteredFDs.contains(read) {
-                        let fd = self.pollFDs[read].fd
-                        self.registrations.removeValue(forKey: Int(fd))
-                        continue
-                    }
-                    if write != read {
-                        self.pollFDs[write] = self.pollFDs[read]
-                        if write != 0 {
-                            self.pollFDIndexes[NIOBSDSocket.Handle(self.pollFDs[write].fd)] = write
-                        }
-                    }
-                    write += 1
-                }
-                self.pollFDs.removeLast(self.pollFDs.count - write)
-                self.deregisteredFDs.removeAll(keepingCapacity: true)
             }
         } else if result == 0 {
             // nothing has happened

@@ -23,6 +23,8 @@ import NIOCore
 
 #if canImport(WinSDK)
 import struct WinSDK.socklen_t
+import var WinSDK.WSAEHOSTUNREACH
+import var WinSDK.WSAEMSGSIZE
 #endif
 
 private struct PendingDatagramWrite {
@@ -63,11 +65,40 @@ extension Error {
     /// - Returns: `true` if the error is recoverable, `false` otherwise.
     fileprivate var isRecoverable: Bool {
         switch self {
-        case let e as IOError where e.errnoCode == EMSGSIZE,
-            let e as IOError where e.errnoCode == EHOSTUNREACH:
+        case let e as IOError where e.isMessageTooLarge || e.isHostUnreachable:
             return true
         default:
             return false
+        }
+    }
+}
+
+// `IOError.errnoCode` traps for an error that is not in the `errno` domain, and on Windows every
+// socket call fails with a WinSock code. Classify by domain instead of reading `errnoCode`.
+extension IOError {
+    fileprivate var isMessageTooLarge: Bool {
+        switch self.error {
+        case .errno(let code):
+            return code == EMSGSIZE
+        #if os(Windows)
+        case .winsock(let code):
+            return code == WSAEMSGSIZE
+        case .windows:
+            return false
+        #endif
+        }
+    }
+
+    fileprivate var isHostUnreachable: Bool {
+        switch self.error {
+        case .errno(let code):
+            return code == EHOSTUNREACH
+        #if os(Windows)
+        case .winsock(let code):
+            return code == WSAEHOSTUNREACH
+        case .windows:
+            return false
+        #endif
         }
     }
 }
@@ -614,11 +645,11 @@ final class PendingDatagramWritesManager: PendingWritesManager {
     /// - Throws: Any error that cannot be ignored by a datagram write.
     private func handleError(_ error: Error) throws -> OneWriteOperationResult {
         switch error {
-        case let e as IOError where e.errnoCode == EMSGSIZE:
+        case let e as IOError where e.isMessageTooLarge:
             let (promise, result) = self.state.recoverableError(ChannelError._writeMessageTooLarge)
             self.fulfillPromise(promise)
             return result
-        case let e as IOError where e.errnoCode == EHOSTUNREACH:
+        case let e as IOError where e.isHostUnreachable:
             let (promise, result) = self.state.recoverableError(ChannelError._writeHostUnreachable)
             self.fulfillPromise(promise)
             return result

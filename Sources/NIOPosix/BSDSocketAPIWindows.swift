@@ -359,7 +359,14 @@ extension NIOBSDSocket {
             nil,
             nil
         ) == SOCKET_ERROR {
-            throw IOError(winsock: WSAGetLastError(), reason: "sendmsg")
+            let error = WSAGetLastError()
+            // A full send buffer on a non-blocking socket is not a failure: report it the way the
+            // POSIX implementation's `syscall(blocking: true)` wrapper does, so the datagram
+            // channel registers for writability and retries.
+            if error == WSAEWOULDBLOCK {
+                return .wouldBlock(0)
+            }
+            throw IOError(winsock: error, reason: "sendmsg")
         }
         return .processed(size_t(NumberOfBytesSent))
     }

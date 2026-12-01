@@ -22,6 +22,7 @@ import NIOCore
 #if os(Windows)
 import let WinSDK.EAFNOSUPPORT
 import let WinSDK.EBADF
+import let WinSDK.WSAEAFNOSUPPORT
 
 import struct WinSDK.socklen_t
 #endif
@@ -211,7 +212,18 @@ class BaseSocket: BaseSocketProtocol {
                     option_len: socklen_t(MemoryLayout.size(ofValue: zero))
                 )
             } catch let e as IOError {
-                if e.errnoCode != EAFNOSUPPORT {
+                let isAFNoSupport: Bool
+                #if os(Windows)
+                switch e.error {
+                case .winsock(WSAEAFNOSUPPORT), .errno(EAFNOSUPPORT):
+                    isAFNoSupport = true
+                default:
+                    isAFNoSupport = false
+                }
+                #else
+                isAFNoSupport = (e.errnoCode == EAFNOSUPPORT)
+                #endif
+                if !isAFNoSupport {
                     // Ignore error that may be thrown by close.
                     _ = try? NIOBSDSocket.close(socket: sock)
                     throw e

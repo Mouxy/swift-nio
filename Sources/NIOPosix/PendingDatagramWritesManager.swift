@@ -22,7 +22,7 @@ import CNIOWindows
 import NIOCore
 
 #if canImport(WinSDK)
-import struct WinSDK.socklen_t
+import WinSDK
 #endif
 
 private struct PendingDatagramWrite {
@@ -57,15 +57,48 @@ private struct PendingDatagramWrite {
     }
 }
 
+#if os(Windows)
+extension IOError {
+    fileprivate var isWindowsMessageTooLarge: Bool {
+        switch self.error {
+        case .winsock(WSAEMSGSIZE), .errno(EMSGSIZE):
+            return true
+        default:
+            return false
+        }
+    }
+
+    fileprivate var isWindowsHostUnreachable: Bool {
+        switch self.error {
+        case .winsock(WSAEHOSTUNREACH),
+            .winsock(WSAENETUNREACH),
+            .winsock(WSAEADDRNOTAVAIL),
+            .winsock(WSAECONNRESET),
+            .winsock(WSAENETDOWN),
+            .winsock(WSAEHOSTDOWN),
+            .errno(EHOSTUNREACH):
+            return true
+        default:
+            return false
+        }
+    }
+}
+#endif
+
 extension Error {
     /// Returns whether the error is "recoverable" from the perspective of datagram sending.
     ///
     /// - Returns: `true` if the error is recoverable, `false` otherwise.
     fileprivate var isRecoverable: Bool {
         switch self {
+        #if os(Windows)
+        case let e as IOError where e.isWindowsMessageTooLarge || e.isWindowsHostUnreachable:
+            return true
+        #else
         case let e as IOError where e.errnoCode == EMSGSIZE,
             let e as IOError where e.errnoCode == EHOSTUNREACH:
             return true
+        #endif
         default:
             return false
         }
@@ -614,6 +647,16 @@ final class PendingDatagramWritesManager: PendingWritesManager {
     /// - Throws: Any error that cannot be ignored by a datagram write.
     private func handleError(_ error: Error) throws -> OneWriteOperationResult {
         switch error {
+        #if os(Windows)
+        case let e as IOError where e.isWindowsMessageTooLarge:
+            let (promise, result) = self.state.recoverableError(ChannelError._writeMessageTooLarge)
+            self.fulfillPromise(promise)
+            return result
+        case let e as IOError where e.isWindowsHostUnreachable:
+            let (promise, result) = self.state.recoverableError(ChannelError._writeHostUnreachable)
+            self.fulfillPromise(promise)
+            return result
+        #else
         case let e as IOError where e.errnoCode == EMSGSIZE:
             let (promise, result) = self.state.recoverableError(ChannelError._writeMessageTooLarge)
             self.fulfillPromise(promise)
@@ -622,6 +665,7 @@ final class PendingDatagramWritesManager: PendingWritesManager {
             let (promise, result) = self.state.recoverableError(ChannelError._writeHostUnreachable)
             self.fulfillPromise(promise)
             return result
+        #endif
         default:
             throw error
         }

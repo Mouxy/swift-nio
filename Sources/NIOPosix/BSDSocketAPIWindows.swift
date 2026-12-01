@@ -294,25 +294,24 @@ extension NIOBSDSocket {
     ) throws -> IOResult<size_t> {
         let iResult: CInt = CNIOWindows_recv(s, buf, CInt(len), 0)
         if iResult == SOCKET_ERROR {
-            throw IOError(winsock: WSAGetLastError(), reason: "recv")
+            let error = WSAGetLastError()
+            if error == WSAEWOULDBLOCK {
+                return .wouldBlock(0)
+            }
+            throw IOError(winsock: error, reason: "recv")
         }
         return .processed(size_t(iResult))
     }
 
-    @inline(never)
-    static func recvmsg(
-        socket s: NIOBSDSocket.Handle,
-        msgHdr lpMsg: UnsafeMutablePointer<msghdr>,
-        flags: CInt
-    )
-        throws -> IOResult<size_t>
-    {
-        // TODO(compnerd) see comment above
+    /// Resolves the `WSARecvMsg` extension function for the given socket.
+    private static func lookupWSARecvMsg(
+        socket Handle: NIOBSDSocket.Handle
+    ) throws -> LPFN_WSARECVMSG {
         var InBuffer = WSAID_WSARECVMSG
         var pfnWSARecvMsg: LPFN_WSARECVMSG?
         var cbBytesReturned: DWORD = 0
         if WinSDK.WSAIoctl(
-            s,
+            Handle,
             SIO_GET_EXTENSION_FUNCTION_POINTER,
             &InBuffer,
             DWORD(MemoryLayout.stride(ofValue: InBuffer)),
@@ -331,11 +330,60 @@ extension NIOBSDSocket {
                 reason: "recvmsg"
             )
         }
+        return WSARecvMsg
+    }
 
+    @inline(never)
+    static func recvmsg(
+        socket s: NIOBSDSocket.Handle,
+        msgHdr lpMsg: UnsafeMutablePointer<msghdr>,
+        flags: CInt
+    )
+        throws -> IOResult<size_t>
+    {
         var dwNumberOfBytesRecvd: DWORD = 0
-        // FIXME(compnerd) is the socket guaranteed to not be overlapped?
-        if WSARecvMsg(s, lpMsg, &dwNumberOfBytesRecvd, nil, nil) == SOCKET_ERROR {
-            throw IOError(winsock: WSAGetLastError(), reason: "recvmsg")
+        let iResult: CInt
+        if lpMsg.pointee.Control.len == 0 {
+            var dwFlags = DWORD(flags)
+            if lpMsg.pointee.name != nil {
+                var fromLen = lpMsg.pointee.namelen
+                iResult = WinSDK.WSARecvFrom(
+                    s,
+                    lpMsg.pointee.lpBuffers,
+                    lpMsg.pointee.dwBufferCount,
+                    &dwNumberOfBytesRecvd,
+                    &dwFlags,
+                    lpMsg.pointee.name,
+                    &fromLen,
+                    nil,
+                    nil
+                )
+                lpMsg.pointee.namelen = fromLen
+            } else {
+                iResult = WinSDK.WSARecvFrom(
+                    s,
+                    lpMsg.pointee.lpBuffers,
+                    lpMsg.pointee.dwBufferCount,
+                    &dwNumberOfBytesRecvd,
+                    &dwFlags,
+                    nil,
+                    nil,
+                    nil,
+                    nil
+                )
+            }
+            lpMsg.pointee.dwFlags = dwFlags
+        } else {
+            let WSARecvMsg = try Self.lookupWSARecvMsg(socket: s)
+            // FIXME(compnerd) is the socket guaranteed to not be overlapped?
+            iResult = WSARecvMsg(s, lpMsg, &dwNumberOfBytesRecvd, nil, nil)
+        }
+        if iResult == SOCKET_ERROR {
+            let error = WSAGetLastError()
+            if error == WSAEWOULDBLOCK {
+                return .wouldBlock(0)
+            }
+            throw IOError(winsock: error, reason: "recvmsg")
         }
         return .processed(size_t(dwNumberOfBytesRecvd))
     }
@@ -346,20 +394,39 @@ extension NIOBSDSocket {
         msgHdr lpMsg: UnsafePointer<msghdr>,
         flags dwFlags: CInt
     ) throws -> IOResult<size_t> {
-        let WSASendMsg = try Self.lookupWSASendMsg(socket: Handle)
-
-        let lpMsg: LPWSAMSG = UnsafeMutablePointer<WSAMSG>(mutating: lpMsg)
         var NumberOfBytesSent: DWORD = 0
-        // FIXME(compnerd) is the socket guaranteed to not be overlapped?
-        if WSASendMsg(
-            Handle,
-            lpMsg,
-            DWORD(dwFlags),
-            &NumberOfBytesSent,
-            nil,
-            nil
-        ) == SOCKET_ERROR {
-            throw IOError(winsock: WSAGetLastError(), reason: "sendmsg")
+        let iResult: CInt
+        if lpMsg.pointee.Control.len == 0 {
+            iResult = WinSDK.WSASendTo(
+                Handle,
+                lpMsg.pointee.lpBuffers,
+                lpMsg.pointee.dwBufferCount,
+                &NumberOfBytesSent,
+                DWORD(dwFlags),
+                lpMsg.pointee.name,
+                lpMsg.pointee.name != nil ? lpMsg.pointee.namelen : 0,
+                nil,
+                nil
+            )
+        } else {
+            let WSASendMsg = try Self.lookupWSASendMsg(socket: Handle)
+            let mutableMsg: LPWSAMSG = UnsafeMutablePointer<WSAMSG>(mutating: lpMsg)
+            // FIXME(compnerd) is the socket guaranteed to not be overlapped?
+            iResult = WSASendMsg(
+                Handle,
+                mutableMsg,
+                DWORD(dwFlags),
+                &NumberOfBytesSent,
+                nil,
+                nil
+            )
+        }
+        if iResult == SOCKET_ERROR {
+            let error = WSAGetLastError()
+            if error == WSAEWOULDBLOCK {
+                return .wouldBlock(0)
+            }
+            throw IOError(winsock: error, reason: "sendmsg")
         }
         return .processed(size_t(NumberOfBytesSent))
     }
@@ -406,7 +473,11 @@ extension NIOBSDSocket {
     ) throws -> IOResult<size_t> {
         let iResult: CInt = CNIOWindows_send(s, buf, CInt(len), 0)
         if iResult == SOCKET_ERROR {
-            throw IOError(winsock: WSAGetLastError(), reason: "send")
+            let error = WSAGetLastError()
+            if error == WSAEWOULDBLOCK {
+                return .wouldBlock(0)
+            }
+            throw IOError(winsock: error, reason: "send")
         }
         return .processed(size_t(iResult))
     }
@@ -420,7 +491,11 @@ extension NIOBSDSocket {
         let ptr = UnsafeMutablePointer(mutating: iovecs.baseAddress)
         let result = WSASend(s, ptr, UInt32(iovecs.count), &bytesSent, 0, nil, nil)
         if result == SOCKET_ERROR {
-            throw IOError(winsock: WSAGetLastError(), reason: "WSASend")
+            let error = WSAGetLastError()
+            if error == WSAEWOULDBLOCK {
+                return .wouldBlock(0)
+            }
+            throw IOError(winsock: error, reason: "WSASend")
         }
         return .processed(Int(bytesSent))
     }
@@ -474,7 +549,69 @@ extension NIOBSDSocket {
     )
         throws -> IOResult<Int>
     {
-        .processed(Int(CNIOWindows_recvmmsg(socket, msgvec, vlen, flags, timeout)))
+        guard vlen > 0 else {
+            return .processed(0)
+        }
+        var cachedRecvMsg: LPFN_WSARECVMSG?
+        for i in 0..<Int(vlen) {
+            var dwNumberOfBytesRecvd: DWORD = 0
+            let iResult: CInt
+            if msgvec[i].msg_hdr.Control.len == 0 {
+                var dwFlags = DWORD(flags)
+                if msgvec[i].msg_hdr.name != nil {
+                    var fromLen = msgvec[i].msg_hdr.namelen
+                    iResult = WinSDK.WSARecvFrom(
+                        socket,
+                        msgvec[i].msg_hdr.lpBuffers,
+                        msgvec[i].msg_hdr.dwBufferCount,
+                        &dwNumberOfBytesRecvd,
+                        &dwFlags,
+                        msgvec[i].msg_hdr.name,
+                        &fromLen,
+                        nil,
+                        nil
+                    )
+                    msgvec[i].msg_hdr.namelen = fromLen
+                } else {
+                    iResult = WinSDK.WSARecvFrom(
+                        socket,
+                        msgvec[i].msg_hdr.lpBuffers,
+                        msgvec[i].msg_hdr.dwBufferCount,
+                        &dwNumberOfBytesRecvd,
+                        &dwFlags,
+                        nil,
+                        nil,
+                        nil,
+                        nil
+                    )
+                }
+                msgvec[i].msg_hdr.dwFlags = dwFlags
+            } else {
+                let WSARecvMsg: LPFN_WSARECVMSG
+                if let cached = cachedRecvMsg {
+                    WSARecvMsg = cached
+                } else {
+                    WSARecvMsg = try Self.lookupWSARecvMsg(socket: socket)
+                    cachedRecvMsg = WSARecvMsg
+                }
+                iResult = withUnsafeMutablePointer(to: &msgvec[i].msg_hdr) { lpMsg in
+                    WSARecvMsg(socket, lpMsg, &dwNumberOfBytesRecvd, nil, nil)
+                }
+            }
+
+            if iResult == SOCKET_ERROR {
+                let error = WSAGetLastError()
+                guard i > 0 else {
+                    if error == WSAEWOULDBLOCK {
+                        return .wouldBlock(0)
+                    }
+                    throw IOError(winsock: error, reason: "recvmmsg")
+                }
+                return .processed(i)
+            }
+            msgvec[i].msg_len = CUnsignedInt(dwNumberOfBytesRecvd)
+        }
+        return .processed(Int(vlen))
     }
 
     @inline(never)
@@ -487,18 +624,40 @@ extension NIOBSDSocket {
         throws -> IOResult<Int>
     {
         // Winsock has no `sendmmsg`, so send the messages one at a time, in the same way the
-        // Darwin shim does. The `WSASendMsg` extension function is resolved once for the whole
-        // batch rather than once per message.
+        // Darwin shim does. When no control data is attached, call `WSASendTo` directly without
+        // a `WSAIoctl` lookup; otherwise resolve `WSASendMsg` once for the whole batch.
         guard vlen > 0 else {
             return .processed(0)
         }
-        let WSASendMsg = try Self.lookupWSASendMsg(socket: socket)
+        var cachedSendMsg: LPFN_WSASENDMSG?
 
         for i in 0..<Int(vlen) {
             var dwNumberOfBytesSent: DWORD = 0
-            // FIXME(compnerd) is the socket guaranteed to not be overlapped?
-            let iResult = withUnsafeMutablePointer(to: &msgvec[i].msg_hdr) { lpMsg in
-                WSASendMsg(socket, lpMsg, DWORD(flags), &dwNumberOfBytesSent, nil, nil)
+            let iResult: CInt
+            if msgvec[i].msg_hdr.Control.len == 0 {
+                iResult = WinSDK.WSASendTo(
+                    socket,
+                    msgvec[i].msg_hdr.lpBuffers,
+                    msgvec[i].msg_hdr.dwBufferCount,
+                    &dwNumberOfBytesSent,
+                    DWORD(flags),
+                    msgvec[i].msg_hdr.name,
+                    msgvec[i].msg_hdr.name != nil ? msgvec[i].msg_hdr.namelen : 0,
+                    nil,
+                    nil
+                )
+            } else {
+                let WSASendMsg: LPFN_WSASENDMSG
+                if let cached = cachedSendMsg {
+                    WSASendMsg = cached
+                } else {
+                    WSASendMsg = try Self.lookupWSASendMsg(socket: socket)
+                    cachedSendMsg = WSASendMsg
+                }
+                // FIXME(compnerd) is the socket guaranteed to not be overlapped?
+                iResult = withUnsafeMutablePointer(to: &msgvec[i].msg_hdr) { lpMsg in
+                    WSASendMsg(socket, lpMsg, DWORD(flags), &dwNumberOfBytesSent, nil, nil)
+                }
             }
 
             if iResult == SOCKET_ERROR {
